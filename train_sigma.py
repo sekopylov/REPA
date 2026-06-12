@@ -482,8 +482,10 @@ def main(args):
     if accelerator.is_main_process:
         surgery_f, surgery_w = open_surgery_csv(surgery_csv_path)
 
-    # Bloop-mode running EMA of g_d (kept on CPU to avoid GPU mem balloon)
-    g_d_ema_cpu = None  # dict {name: cpu tensor} when sigma_mode == "bloop"
+    # Bloop-mode running EMA of g_d. Kept on GPU in fp32 — REPA support is
+    # ~30M params (~120 MB fp32), negligible vs A100 free memory. Avoiding the
+    # CPU↔GPU sync per step is ~2× faster than the original CPU placement.
+    g_d_ema = None  # dict {name: gpu fp32 tensor} when sigma_mode == "bloop"
 
     for epoch in range(args.epochs):
         model.train()
@@ -605,26 +607,51 @@ def main(args):
 
                     # 6. Choose projection direction (raw g_diff or Bloop EMA).
                     if args.sigma_mode == "bloop":
-                        if g_d_ema_cpu is None:
-                            g_d_ema_cpu = {
-                                n: (v.detach().to('cpu', torch.float32).clone() if v is not None else None)
-                                for n, v in g_diff.items()
-                            }
-                        else:
+                        # ----- safety: skip EMA update when g_diff is non-finite -----
+                        # In fp16 mixed-precision, individual backward passes
+                        # routinely produce inf elements; GradScaler detects this
+                        # at optimizer step and skips the param update. The bloop
+                        # EMA is *not* under scaler control, so a single inf would
+                        # permanently poison the EMA. We synchronize with the
+                        # scaler's decision by checking finiteness here and
+                        # skipping the update on poisoned steps. The skipped step
+                        # contributes ~(1-β) = 1% to the EMA window (β=0.99 →
+                        # effective window ~100 steps), so missing it has
+                        # negligible effect on EMA quality.
+                        finite_check = torch.tensor(True, device=device)
+                        for v in g_diff.values():
+                            if v is not None:
+                                finite_check = finite_check & torch.isfinite(v).all()
+                        g_diff_finite = bool(finite_check.item())
+
+                        if g_d_ema is None:
+                            if g_diff_finite:
+                                g_d_ema = {
+                                    n: (v.detach().to(torch.float32).clone() if v is not None else None)
+                                    for n, v in g_diff.items()
+                                }
+                        elif g_diff_finite:
                             for n, v in g_diff.items():
                                 if v is None:
                                     continue
-                                v_cpu32 = v.detach().to('cpu', torch.float32)
-                                if g_d_ema_cpu[n] is None:
-                                    g_d_ema_cpu[n] = v_cpu32.clone()
+                                v_fp32 = v.detach().to(torch.float32)
+                                if g_d_ema[n] is None:
+                                    g_d_ema[n] = v_fp32.clone()
                                 else:
-                                    g_d_ema_cpu[n].mul_(args.sigma_bloop_beta).add_(
-                                        v_cpu32, alpha=1 - args.sigma_bloop_beta
+                                    g_d_ema[n].mul_(args.sigma_bloop_beta).add_(
+                                        v_fp32, alpha=1 - args.sigma_bloop_beta
                                     )
-                        g_d_for_projection = {
-                            n: (v.to(device).to(g_diff[n].dtype) if v is not None and g_diff.get(n) is not None else None)
-                            for n, v in g_d_ema_cpu.items()
-                        }
+                        # else: g_diff has inf/nan — keep previous EMA unchanged.
+
+                        if g_d_ema is not None:
+                            g_d_for_projection = {
+                                n: (v.to(g_diff[n].dtype) if v is not None and g_diff.get(n) is not None else None)
+                                for n, v in g_d_ema.items()
+                            }
+                        else:
+                            # First step had non-finite g_diff — fall back to
+                            # raw g_diff this step (EMA will start on next good step).
+                            g_d_for_projection = g_diff
                     else:
                         g_d_for_projection = g_diff
 
@@ -650,6 +677,17 @@ def main(args):
 
                     if do_project and norm_sq_d > 0:
                         alpha = dot / (norm_sq_d + 1e-30)
+                        # Defense-in-depth: clip alpha to a sane range. Without
+                        # this, a transient mismatch between |g_diff| and the
+                        # smoothed |EMA| (especially during early bloop warmup)
+                        # can produce |alpha| >> 1 and shove a huge multiple of
+                        # the diffusion direction into the REPA gradient,
+                        # destabilising fp16 training. Symmetric clip preserves
+                        # sign. The hard PCGrad case naturally has |alpha| ≤ 1
+                        # because dot ≤ ‖g_d‖·‖g_r‖ ≤ ‖g_d‖² when on the same
+                        # gradient axis; with EMA-stabilised reference this is
+                        # no longer guaranteed.
+                        alpha = max(-5.0, min(5.0, float(alpha)))
                         apply_surgery_inplace(g_repa, g_d_for_projection, repa_support, alpha)
                         projected = True
                     else:
