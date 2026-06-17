@@ -516,7 +516,9 @@ def main(args):
 
             with accelerator.accumulate(model):
                 model_kwargs = dict(y=labels)
-                loss, proj_loss = loss_fn(model, x, model_kwargs, zs=zs)
+                # main loss.py returns 3 values (denoising, proj, div); div_coeff=0
+                # in all food runs so the div term is unused — discard it for parity.
+                loss, proj_loss, _div_loss = loss_fn(model, x, model_kwargs, zs=zs)
                 loss_mean = loss.mean()
                 proj_loss_mean = proj_loss.mean()
 

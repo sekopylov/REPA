@@ -159,7 +159,10 @@ class SILoss:
         # Operates on normalized features → orthogonal to proj_loss.
         # Does not collapse regardless of div_coeff magnitude.
         # Broadcast to per-sample shape so accelerator.gather() works in train.py.
-        cov_loss_scalar = self.covariance_loss(zs_tilde)
+        # .to(denoising_loss.device): for the baseline (enc_type=none) zs_tilde
+        # is empty, so covariance_loss falls back to a CPU zero tensor; move it to
+        # the model device so accelerator.gather() (CUDA-only) does not fail.
+        cov_loss_scalar = self.covariance_loss(zs_tilde).to(denoising_loss.device)
         div_loss = cov_loss_scalar.expand(denoising_loss.shape[0])
 
         return denoising_loss, proj_loss, div_loss
